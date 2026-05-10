@@ -1,117 +1,167 @@
 /**
  * Sheet Dash — Webhook for inline cell edits
- * ─────────────────────────────────────────────────────────────────────────
+ * ──────────────────────────────────────────────────────────────────────────
+ * See apps-script/README.md (alongside this file in the repo) for full
+ * setup instructions with diagnostics. Quick version:
  *
- * INSTALL (one-time, ~3 minutes):
- *   1. Open your Google Sheet.
- *   2. Extensions → Apps Script. A new tab opens.
- *   3. Delete whatever is in the editor and paste this entire file.
- *   4. Edit the SHARED_SECRET line below — change "change-me" to a random
- *      string. This is your password between the dashboard and your sheet.
- *      (You'll paste the same string into the dashboard.)
- *   5. Click the disk icon to save (Ctrl/Cmd+S).
- *   6. Click "Deploy" → "New deployment".
- *   7. Click the gear next to "Select type" → choose "Web app".
- *   8. Description: "Sheet Dash CRUD" (or anything).
- *      Execute as: "Me"
- *      Who has access: "Anyone"   ← this is fine; the SHARED_SECRET protects it
- *   9. Click "Deploy". Authorize when prompted (Google will warn that the
- *      script isn't verified — that's expected for personal scripts; click
- *      "Advanced" → "Go to (unsafe)" → "Allow").
- *  10. Copy the "Web app URL". Paste it into Sheet Dash along with your
- *      SHARED_SECRET.
+ *   1. Open your sheet → Extensions → Apps Script
+ *   2. Paste this entire file (replacing the default code)
+ *   3. Edit the SHARED_SECRET below to your own random string
+ *   4. Save (Ctrl/Cmd+S)
+ *   5. Deploy → New deployment → type "Web app"
+ *      Execute as: Me · Who has access: Anyone (NOT "Anyone with Google account")
+ *   6. Authorize when Google prompts (Advanced → Go to (unsafe) → Allow)
+ *   7. Copy the Web app URL → paste into Sheet Dash with the SHARED_SECRET
  *
- *  Done. The dashboard can now save edits back to your sheet.
+ * To verify: visit YOUR_WEB_APP_URL?secret=YOUR_SECRET in a browser.
+ * You should see JSON listing your tabs and their headers.
  *
- *  To update this script later: edit it, then Deploy → Manage deployments →
- *  pencil icon → Version: New version → Deploy.
+ * To update: edit, save, then Deploy → Manage deployments → pencil icon →
+ *            Version: New version → Deploy.
  *
- * ─────────────────────────────────────────────────────────────────────────
+ * ──────────────────────────────────────────────────────────────────────────
  */
 
 const SHARED_SECRET = "change-me";
 
-/**
- * Handle POST requests from the dashboard.
- * Expected payload: { secret, action, sheetGid, rowIndex, column, value }
- *   - sheetGid:  numeric tab id (e.g. 0). Find in your sheet URL: gid=NNN.
- *   - rowIndex:  zero-based data row index (the dashboard sends this; row 0
- *                = first row of data, AFTER the header row).
- *   - column:    column header name as it appears in row 1.
- *   - value:     new cell value (string).
- */
-function doPost(e) {
-  try {
-    const body = JSON.parse(e.postData.contents);
-
-    if (body.secret !== SHARED_SECRET) {
-      return json({ ok: false, error: "Unauthorized" }, 401);
-    }
-
-    if (body.action !== "update") {
-      return json({ ok: false, error: "Unsupported action: " + body.action }, 400);
-    }
-
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = sheetByGid(ss, body.sheetGid);
-    if (!sheet) {
-      return json({ ok: false, error: "Sheet/tab not found for gid=" + body.sheetGid }, 404);
-    }
-
-    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    const colIndex = headers.indexOf(body.column);
-    if (colIndex === -1) {
-      return json({ ok: false, error: "Column not found: " + body.column }, 404);
-    }
-
-    // rowIndex is zero-based data row; +2 because Sheets is 1-indexed and
-    // row 1 is the header.
-    const sheetRow = Number(body.rowIndex) + 2;
-    if (!Number.isFinite(sheetRow) || sheetRow < 2) {
-      return json({ ok: false, error: "Invalid rowIndex" }, 400);
-    }
-
-    const lastRow = sheet.getLastRow();
-    if (sheetRow > lastRow) {
-      return json({ ok: false, error: "Row out of range" }, 400);
-    }
-
-    sheet.getRange(sheetRow, colIndex + 1).setValue(body.value);
-
-    return json({
-      ok: true,
-      written: { row: sheetRow, column: body.column, value: body.value },
-    });
-  } catch (err) {
-    return json({ ok: false, error: String(err && err.message || err) }, 500);
-  }
-}
-
-/**
- * GET ping — useful for checking the webhook is alive without writing.
- * Browse to the web app URL with ?secret=YOUR_SECRET to get a status.
- */
-function doGet(e) {
-  if (!e.parameter || e.parameter.secret !== SHARED_SECRET) {
-    return json({ ok: false, error: "Unauthorized" }, 401);
-  }
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  return json({
-    ok: true,
-    spreadsheet: ss.getName(),
-    tabs: ss.getSheets().map(s => ({ name: s.getName(), gid: s.getSheetId() })),
-  });
-}
-
-function sheetByGid(ss, gid) {
-  const wanted = Number(gid);
-  return ss.getSheets().find(s => s.getSheetId() === wanted) || null;
-}
-
-function json(payload, status) {
-  // Apps Script Web Apps can't actually set HTTP status codes on the response,
-  // so we mirror the status into the body. The dashboard checks payload.ok.
+function json(payload) {
   return ContentService
     .createTextOutput(JSON.stringify(payload))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Find the actual header row in a sheet, skipping leading empty rows or
+ * single-cell title banners. Returns { headerRow, headers, lastCol } where
+ * headerRow is 1-indexed (matches Sheets row numbering).
+ */
+function detectHeaderRow(sheet) {
+  const lastCol = sheet.getLastColumn();
+  const lastRow = sheet.getLastRow();
+  if (lastCol < 1 || lastRow < 1) {
+    return { headerRow: 0, headers: [], lastCol: 0 };
+  }
+  // Scan the first 8 rows. Header = first row with ≥2 non-empty cells AND
+  // ≥50% of columns filled.
+  const scanLimit = Math.min(lastRow, 8);
+  for (var r = 1; r <= scanLimit; r++) {
+    const row = sheet.getRange(r, 1, 1, lastCol).getValues()[0];
+    const nonEmpty = row.filter(function (v) {
+      return String(v).trim() !== "";
+    }).length;
+    if (nonEmpty >= 2 && nonEmpty / lastCol >= 0.5) {
+      return { headerRow: r, headers: row, lastCol: lastCol };
+    }
+  }
+  return {
+    headerRow: 0,
+    headers: sheet.getRange(1, 1, 1, lastCol).getValues()[0],
+    lastCol: lastCol,
+  };
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return json({ ok: false, error: "No POST body received" });
+    }
+    const body = JSON.parse(e.postData.contents);
+
+    if (body.secret !== SHARED_SECRET) {
+      return json({ ok: false, error: "Unauthorized" });
+    }
+    if (body.action !== "update") {
+      return json({ ok: false, error: "Unsupported action: " + body.action });
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheets().find(function (s) {
+      return s.getSheetId() === Number(body.sheetGid);
+    });
+    if (!sheet) {
+      return json({ ok: false, error: "Sheet not found for gid=" + body.sheetGid });
+    }
+
+    const detected = detectHeaderRow(sheet);
+    if (detected.headerRow === 0) {
+      return json({
+        ok: false,
+        error: "Could not detect a header row in the first 8 rows.",
+        sampleRows: sheet.getRange(1, 1, Math.min(5, sheet.getLastRow()), detected.lastCol).getValues(),
+      });
+    }
+    const headers = detected.headers;
+    const headerRow = detected.headerRow;
+
+    // Tolerant column match: trim + lowercase
+    const want = String(body.column || "").trim().toLowerCase();
+    const colIndex = headers.findIndex(function (h) {
+      return String(h).trim().toLowerCase() === want;
+    });
+    if (colIndex === -1) {
+      return json({
+        ok: false,
+        error: "Column not found: " + body.column,
+        availableHeaders: headers.map(function (h) { return String(h); }),
+        headerRow: headerRow,
+      });
+    }
+
+    // body.rowIndex is 0-based, counting from the FIRST DATA ROW.
+    // Real sheet row = headerRow + 1 + rowIndex.
+    const sheetRow = headerRow + 1 + Number(body.rowIndex);
+    if (!isFinite(sheetRow) || sheetRow <= headerRow) {
+      return json({ ok: false, error: "Invalid rowIndex" });
+    }
+    if (sheetRow > sheet.getLastRow()) {
+      return json({ ok: false, error: "Row out of range (last row is " + sheet.getLastRow() + ")" });
+    }
+
+    sheet.getRange(sheetRow, colIndex + 1).setValue(body.value);
+    return json({
+      ok: true,
+      written: {
+        row: sheetRow,
+        column: headers[colIndex],
+        value: body.value,
+      },
+      headerRow: headerRow,
+    });
+  } catch (err) {
+    return json({
+      ok: false,
+      error: "Script error: " + (err && err.message ? err.message : String(err)),
+    });
+  }
+}
+
+/**
+ * Diagnostic ping. Visit YOUR_WEB_APP_URL?secret=YOUR_SECRET in a browser
+ * to verify the deployment is alive and see each tab's headers.
+ */
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) || {};
+    if (params.secret !== SHARED_SECRET) {
+      return json({ ok: false, error: "Unauthorized" });
+    }
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const tabs = ss.getSheets().map(function (s) {
+      const detected = detectHeaderRow(s);
+      return {
+        name: s.getName(),
+        gid: s.getSheetId(),
+        headerRow: detected.headerRow,
+        headers: detected.headers.map(function (h) { return String(h); }),
+        rowCount: s.getLastRow(),
+        colCount: s.getLastColumn(),
+      };
+    });
+    return json({ ok: true, spreadsheet: ss.getName(), tabs: tabs });
+  } catch (err) {
+    return json({
+      ok: false,
+      error: "doGet error: " + (err && err.message ? err.message : String(err)),
+    });
+  }
 }

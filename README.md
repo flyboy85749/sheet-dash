@@ -1,69 +1,159 @@
-# Sheet Dash — Phase 1.5
+# Sheet Dash
 
-Paste a Google Sheet URL → get a dashboard. Optionally enable inline editing via a small Apps Script in your own sheet.
+Paste a Google Sheet URL → get a dashboard. Optionally enable inline editing through a small Apps Script the user pastes into their own sheet.
 
-## Run locally
+**Status:** Phase 1.5 — auto-generated dashboards with inline cell editing. No user accounts, no OAuth, no persistence yet.
 
-```bash
-npm install
-npm run dev   # http://localhost:3000
-npm test      # run inference engine tests (28 currently)
+```
+┌─────────────────┐     ┌──────────────┐     ┌─────────────────┐
+│  Google Sheet   │ ──> │  Sheet Dash  │ ──> │   Dashboard     │
+│  (public CSV)   │     │  (this app)  │     │   (auto-built)  │
+└─────────────────┘     └──────────────┘     └─────────────────┘
+        ▲                                            │
+        │                                            │ edits
+        │      ┌─────────────────────┐              │
+        └──────│  Apps Script in     │ <────────────┘
+               │  user's own sheet   │   (via /api/write proxy)
+               └─────────────────────┘
 ```
 
-## Phase 1.5 — what's new
+For end users (how to use the deployed app), see [`SETUP.md`](./SETUP.md).
+For the Apps Script setup, see [`apps-script/README.md`](./apps-script/README.md).
 
-- **Inline cell editing** in the data table, with type-aware inputs (dropdowns for categories, checkboxes for booleans, date pickers for dates, number fields for measurements)
-- **Apps Script webhook** for write-back. The user pastes a small script into their own sheet, deploys it as a Web App, and pastes the URL into the dashboard. Their data never leaves their Google account.
-- **Per-sheet webhook config** stored in localStorage, keyed by sheet ID
-- **Optimistic save UI**: cells flash amber while saving, green on success, red on error. Dashboard re-fetches ~1.5s after each save.
+---
 
-## How editing works
+## Quick start
 
-Sheet Dash reads via the public CSV export (no auth) but writes through the user's own Apps Script. This means:
+```bash
+git clone <your-repo>
+cd sheet-dash
+npm install
+npm run dev    # http://localhost:3000
+npm test       # 28 schema-inference tests
+```
 
-- No OAuth, no Google Cloud project
-- No tokens or credentials touch the Sheet Dash server
-- Each user controls their own write endpoint
-- The shared secret stays in the user's browser + their script
+That's the whole setup. No env vars, no DB, no third-party services to configure.
 
-The write proxy at `/api/write` exists only to bypass CORS — Apps Script Web Apps don't return CORS headers, so we forward the request server-side and pass through the response.
+## What it does
 
-## Setup for end users
+**Read side (always works, anonymous):**
 
-1. Open the sheet → Extensions → Apps Script
-2. Paste `apps-script/sheet-dash-webhook.gs`, edit the `SHARED_SECRET` line
-3. Deploy → New deployment → Web app → access "Anyone" → Deploy
-4. Authorize when Google prompts (may need "Advanced → unsafe → allow" for personal scripts)
-5. Copy the Web app URL, paste into Sheet Dash along with the secret
+1. User pastes a Google Sheet URL (must be shared "Anyone with the link" or published to web)
+2. Server fetches the sheet's CSV export
+3. Inference engine classifies each column: `date`, `currency`, `percent`, `number`, `boolean`, `email`, `url`, `image`, `phone`, `category`, `identifier`, `text`, etc.
+4. Layout proposer ranks widget candidates (KPIs, time-series, bars, donuts, top-N lists, table)
+5. Top widgets render in a 12-column grid
 
-The "Enable editing" modal in the dashboard includes a copy of the script and the steps inline.
+**Write side (optional, requires one-time per-sheet setup):**
+
+1. User pastes the contents of `apps-script/sheet-dash-webhook.gs` into their sheet's Apps Script
+2. They deploy it as a Web App with "Anyone" access
+3. They paste the resulting URL + a shared secret into Sheet Dash's settings (browser-local, never sent to our server)
+4. Cell edits in the dashboard's data table POST through `/api/write` (a CORS proxy) to the user's webhook, which writes to their sheet
+
+The dashboard never has direct write access to anyone's sheet. Each user's edits flow through their own Apps Script running in their own Google account.
 
 ## Architecture
 
-| Concern | Where |
-|---|---|
-| Sheet URL → CSV export URL | `lib/sheetUrl.mjs` |
-| CSV → schema → widget proposals | `lib/inferSchema.mjs`, `lib/proposeLayout.mjs` |
-| Row-level data shaping for widgets | `lib/shapeData.mjs` |
-| Read endpoint | `app/api/sheet/route.js` |
-| Write proxy | `app/api/write/route.js` |
-| Apps Script template | `apps-script/sheet-dash-webhook.gs` |
-| Webhook config (per-sheet, browser-local) | `lib/useWebhookConfig.mjs` |
-| Editable table | `components/EditableTable.jsx` |
-| All other widgets | `components/Widget.jsx` |
-| Setup modal | `components/WebhookSetupModal.jsx` |
+```
+sheet-dash/
+├── app/
+│   ├── api/
+│   │   ├── sheet/route.js       # GET: fetch sheet, parse, infer, propose
+│   │   └── write/route.js       # POST: proxy edits to user's Apps Script
+│   ├── layout.js
+│   ├── page.js                  # main UI: input → dashboard
+│   └── globals.css
+├── components/
+│   ├── Widget.jsx               # all renderers: KPI, charts, table, etc.
+│   ├── EditableTable.jsx        # type-aware inline editing
+│   └── WebhookSetupModal.jsx    # in-app Apps Script setup wizard
+├── lib/
+│   ├── inferSchema.mjs          # column type detection
+│   ├── proposeLayout.mjs        # schema → ranked widget proposals
+│   ├── shapeData.mjs            # rows + proposal → widget-ready data
+│   ├── sheetUrl.mjs             # parses Sheets URLs (id, gid extraction)
+│   ├── useWebhookConfig.mjs     # browser-local webhook config
+│   ├── inferSchema.test.mjs     # 28 inference tests
+│   ├── e2e.mjs                  # sales-data e2e walkthrough
+│   └── e2e-screenshot.mjs       # lookup-table e2e walkthrough
+└── apps-script/
+    ├── sheet-dash-webhook.gs    # the script users paste into their sheet
+    └── README.md                # detailed setup walkthrough
+```
 
-## What Phase 2 adds
+### Inference engine highlights
 
-- Postgres on Hostinger for saved dashboards
-- OAuth for private sheets (read + write)
-- Scheduled refresh (n8n webhook trigger)
-- Add/delete row support
-- Column ordering, hiding, custom titles
+The engine in `lib/inferSchema.mjs` handles real-world messy data:
 
-## What Phase 3 adds
+- **Identifier detection** — columns named `id`, `zip`, `sku`, `account_no` etc. are typed `identifier` and never aggregated. Numeric columns of all-unique large integers are also flagged unless the header looks like a measurement (`qty`, `units`, `price`, etc.).
+- **Sparse-number detection** — columns >80% zero values are typed `sparse-number` and excluded from KPIs.
+- **Boolean tightening** — pure 0/1 columns are not flagged as boolean unless at least one row has a word-form value (`true`, `false`, `yes`, `no`).
+- **Density tracking** — every column carries the fraction of rows it's populated in. Mostly-empty date columns won't propose time-series charts.
+- **Header-row detection** (in the API route's `trimToHeaderRow`) — sheets with title banners or blank leading rows are handled transparently. The Apps Script does the same detection on the write side so reads and writes stay aligned.
 
-- Drag-drop builder via `react-grid-layout`
-- Widget binding panel (remap columns → widgets)
+### Layout proposer highlights
+
+`lib/proposeLayout.mjs`:
+
+- Real numeric columns → KPI cards (sum, with currency formatting)
+- Falls back to **count-based KPIs** ("Total records", "Unique Status") when there are no real measurements — this is what makes lookup-table sheets render nicely instead of summing IDs
+- Date + numerics → multi-series time-series chart
+- Date alone → records-per-day count timeline
+- Categories → distribution donuts (skipped when cardinality is 1)
+- Text columns → top-N proportional bar lists
+- Image URL columns → card grid
+- Always includes a data table at the bottom (the only place the editing happens)
+
+## Testing
+
+```bash
+npm test                          # the unit test suite
+node lib/e2e.mjs                  # walks a sales-data scenario
+node lib/e2e-screenshot.mjs       # walks a lookup-table scenario
+```
+
+When debugging schema inference on a real sheet, the dashboard's "Inferred schema" expander at the bottom of the page is the fastest diagnostic — it shows the type, density, cardinality, and sample for each column.
+
+## Deploying
+
+Vercel is the path of least resistance:
+
+```bash
+vercel --prod
+```
+
+No env vars are required for Phase 1.5. The user's webhook URL and secret live in their browser's localStorage; the Sheet Dash server never sees them after they're forwarded to the upstream Apps Script.
+
+For Hostinger/self-hosted Node, build and serve with:
+
+```bash
+npm run build
+npm start
+```
+
+## Etsy template variant
+
+For a downloadable, deploy-your-own version of this same code, see the planned `etsy-template/` branch. The two differences from the SaaS version:
+
+- Sheet URL hardcoded in `config.json` instead of pasted at runtime
+- Optional theme tokens in `theme.config.json`
+
+## Roadmap
+
+**Phase 2** — auth, persistence, OAuth for private sheets:
+- NextAuth + Postgres (self-hosted on Hostinger)
+- Google OAuth scope for `spreadsheets.readonly` (and optionally `spreadsheets` for write)
+- Saved dashboards keyed to a user
+- Scheduled refresh via n8n webhook trigger
+- Add/delete row support in the editor
+
+**Phase 3** — drag-drop builder:
+- `react-grid-layout` for canvas
+- Widget binding panel (remap any column to any widget)
 - Theme picker
-- Persisted layouts per user
+- Persisted layouts per dashboard
+
+## License
+
+(your choice — MIT is the standard for permissive open source)
